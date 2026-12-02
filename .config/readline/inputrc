@@ -1,0 +1,9 @@
+# Clear the terminal screen clutter and show options instantly
+set show-all-if-ambiguous on
+
+# Force the visual completion grid to highlight your active selection
+set page-completions off
+set completion-show-all-minus-prefix on
+
+# Bind the Tab key directly using its escape sequence instead of a string literal
+"\C-i": menu-complete

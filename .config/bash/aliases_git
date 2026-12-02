@@ -1,0 +1,302 @@
+# Git aliases — sourced from ~/.config/bash/aliases (keeps that file clean).
+#
+#   gs            short status
+#   gb [name]     list branches / switch to branch (creates it if missing)
+#   gc "msg"      stage everything + commit
+#   gca ["msg"]   stage everything + amend last commit (refuses if already pushed)
+#   gf            fetch (pruned) and show how far ahead/behind the branch is
+#   gp [-y]       preview -> confirm -> push (sets upstream if missing, never forces); -y skips the confirm
+#   gpl           fetch -> preview incoming -> confirm -> pull --rebase --autostash
+#   gundo         soft-reset last commit (changes stay staged), asks first
+#   gbd [name]    delete merged branches (asks first) or one named branch
+#   gl            short log (last 15 commits, current branch)
+#   gll           full graph log, all branches
+#   ghelp         this list
+#
+# Help text for ghelp comes from the '# @help usage | description' line above each function.
+# Add one when you add an alias.
+
+unalias gl gll 2>/dev/null
+
+_GIT_ALIASES_FILE="${BASH_SOURCE[0]}"
+
+# ---- helpers -------------------------------------------------------------
+
+_git_in_repo() {
+    git rev-parse --is-inside-work-tree >/dev/null 2>&1 && return 0
+    echo "not a git repository" >&2
+    return 1
+}
+
+_git_confirm() {
+    local reply
+    read -r -p "$1 [y/N] " reply
+    [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+_git_branch() {
+    git symbolic-ref --short -q HEAD || { echo "detached HEAD, no current branch" >&2; return 1; }
+}
+
+_git_has_upstream() {
+    git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1
+}
+
+# main/master (whichever exists), used as the base for gbd
+_git_base_branch() {
+    local b
+    for b in main master; do
+        git show-ref --verify --quiet "refs/heads/$b" && { echo "$b"; return 0; }
+    done
+    return 1
+}
+
+_GIT_LOG_FMT='%C(bold blue)%h%C(reset) - %C(bold green)(%ar)%C(reset) %C(white)%s%C(reset) %C(dim white)- %an%C(reset)%C(bold yellow)%d%C(reset)'
+
+# ---- status / branches ---------------------------------------------------
+
+# @help gs | short status (branch + changes)
+gs() {
+    _git_in_repo || return 1
+    git status -sb "$@"
+}
+
+# @help gb [name] | list branches; with a name: switch to it, track the remote one, or create it
+gb() {
+    _git_in_repo || return 1
+
+    if [ -z "$1" ]; then
+        git branch -vv
+        return
+    fi
+
+    if git show-ref --verify --quiet "refs/heads/$1"; then
+        git switch "$1"
+    elif git show-ref --verify --quiet "refs/remotes/origin/$1"; then
+        echo "tracking origin/$1"
+        git switch "$1"
+    else
+        echo "creating new branch '$1'"
+        git switch -c "$1"
+    fi
+}
+
+# ---- commit --------------------------------------------------------------
+
+# @help gc "msg" | stage everything and commit
+gc() {
+    if [ -z "$1" ]; then
+        echo "needs a message"
+        return 1
+    fi
+
+    git add -A
+    git commit -m "$1"
+}
+
+# @help gca ["msg"] | stage everything and amend the last commit (refuses if already pushed)
+gca() {
+    _git_in_repo || return 1
+
+    if [ -n "$(git branch -r --contains HEAD 2>/dev/null)" ]; then
+        echo "refusing: last commit is already on a remote branch (amending would need a force-push)" >&2
+        return 1
+    fi
+
+    git add -A
+    if [ -n "$1" ]; then
+        git commit --amend -m "$1"
+    else
+        git commit --amend --no-edit
+    fi
+}
+
+# @help gundo | soft-reset the last commit, changes stay staged (asks first)
+gundo() {
+    _git_in_repo || return 1
+
+    if ! git rev-parse --verify -q HEAD~1 >/dev/null; then
+        echo "no previous commit to go back to" >&2
+        return 1
+    fi
+
+    echo "will undo (changes stay staged):"
+    git --no-pager log -1 --format="  %C(bold blue)%h%C(reset) %s"
+    if [ -n "$(git branch -r --contains HEAD 2>/dev/null)" ]; then
+        echo "  note: this commit is already pushed; your branch will diverge from the remote"
+    fi
+
+    _git_confirm "undo it?" || { echo "aborted"; return 1; }
+    git reset --soft HEAD~1
+}
+
+# ---- push / pull ---------------------------------------------------------
+
+# @help gf | fetch (pruned) and show how far ahead/behind the branch is
+gf() {
+    _git_in_repo || return 1
+    git fetch --prune "$@" || return 1
+    git status -sb
+}
+
+# @help gp [-y] | show commits to push, confirm, push (sets upstream if missing, never forces); -y skips the confirm
+gp() {
+    _git_in_repo || return 1
+    local branch ahead behind remote assume_yes=0
+    if [ "$1" = "-y" ] || [ "$1" = "--yes" ]; then assume_yes=1; fi
+    branch=$(_git_branch) || return 1
+
+    git status -sb
+    echo
+
+    if _git_has_upstream; then
+        ahead=$(git rev-list --count '@{u}..HEAD')
+        behind=$(git rev-list --count 'HEAD..@{u}')
+
+        if [ "$behind" -gt 0 ]; then
+            echo "behind upstream by $behind commit(s) (as of last fetch), run gpl first" >&2
+            return 1
+        fi
+        if [ "$ahead" -eq 0 ]; then
+            echo "nothing to push"
+            return 0
+        fi
+
+        echo "to push ($ahead):"
+        git --no-pager log --graph --format="$_GIT_LOG_FMT" '@{u}..HEAD'
+        echo
+        (( assume_yes )) || _git_confirm "push to $(git rev-parse --abbrev-ref '@{u}')?" || { echo "aborted"; return 1; }
+        git push
+    else
+        remote=$(git remote | grep -x origin || git remote | head -n1)
+        if [ -z "$remote" ]; then
+            echo "no remote configured" >&2
+            return 1
+        fi
+
+        echo "no upstream for '$branch'. commits that will be published (last 10):"
+        git --no-pager log --graph -10 --format="$_GIT_LOG_FMT"
+        echo
+        (( assume_yes )) || _git_confirm "push -u $remote $branch?" || { echo "aborted"; return 1; }
+        git push -u "$remote" "$branch"
+    fi
+}
+
+# @help gpl | fetch, show incoming commits, confirm, pull --rebase --autostash
+gpl() {
+    _git_in_repo || return 1
+    local ahead behind
+
+    if ! _git_has_upstream; then
+        echo "no upstream set for this branch, nothing to pull (gp will set one)" >&2
+        return 1
+    fi
+
+    git fetch || return 1
+
+    ahead=$(git rev-list --count '@{u}..HEAD')
+    behind=$(git rev-list --count 'HEAD..@{u}')
+
+    if [ "$behind" -eq 0 ]; then
+        echo "up to date with $(git rev-parse --abbrev-ref '@{u}')"
+        [ "$ahead" -gt 0 ] && echo "($ahead local commit(s) not pushed yet)"
+        return 0
+    fi
+
+    echo "incoming ($behind):"
+    git --no-pager log --graph --format="$_GIT_LOG_FMT" 'HEAD..@{u}'
+    echo
+    git --no-pager diff --stat 'HEAD...@{u}'
+    echo
+
+    if [ "$ahead" -gt 0 ]; then
+        echo "diverged: your $ahead local commit(s) will be replayed on top of the incoming ones"
+    else
+        echo "fast-forward, no local commits to replay"
+    fi
+    if ! git diff-index --quiet HEAD --; then
+        echo "uncommitted changes: they'll be stashed and restored automatically"
+    fi
+
+    _git_confirm "pull --rebase?" || { echo "aborted"; return 1; }
+    git pull --rebase --autostash
+}
+
+# ---- cleanup -------------------------------------------------------------
+
+# @help gbd [name] | delete merged branches (asks first), or one named branch
+gbd() {
+    _git_in_repo || return 1
+
+    if [ -n "$1" ]; then
+        if git branch -d "$1"; then
+            return 0
+        fi
+        _git_confirm "'$1' is not fully merged. force delete?" || { echo "aborted"; return 1; }
+        git branch -D "$1"
+        return
+    fi
+
+    local base current merged
+    base=$(_git_base_branch) || { echo "no main/master branch found" >&2; return 1; }
+    current=$(git symbolic-ref --short -q HEAD)
+
+    merged=$(git branch --merged "$base" --format='%(refname:short)' \
+        | grep -vxE "$base|main|master|develop|${current:-^$}")
+
+    if [ -z "$merged" ]; then
+        echo "no merged branches to delete (base: $base)"
+        return 0
+    fi
+
+    echo "merged into $base:"
+    echo "$merged" | sed 's/^/  /'
+    _git_confirm "delete these?" || { echo "aborted"; return 1; }
+    echo "$merged" | xargs git branch -d
+}
+
+# ---- log -----------------------------------------------------------------
+
+# @help gl [git log args] | short graph log, last 15 commits on this branch
+gl() {
+    _git_in_repo || return 1
+    git log --graph --abbrev-commit --decorate --format="tformat:$_GIT_LOG_FMT" -15 "$@"
+}
+
+# @help gll [git log args] | full graph log of all branches
+gll() {
+    _git_in_repo || return 1
+    git log --graph --abbrev-commit --decorate --format="tformat:$_GIT_LOG_FMT" --all "$@"
+}
+
+# ---- help ----------------------------------------------------------------
+
+# @help ghelp | list these git aliases with usage and description
+ghelp() {
+    local cols width=0 usage desc line
+    local -a usages=() descs=()
+    cols=$(tput cols 2>/dev/null || echo 80)
+
+    while IFS= read -r line; do
+        line=${line#\# @help }
+        usage=${line%% | *}
+        desc=${line#* | }
+        usages+=("$usage")
+        descs+=("$desc")
+        (( ${#usage} > width )) && width=${#usage}
+    done < <(grep '^# @help ' "$_GIT_ALIASES_FILE")
+
+    local i dw=$(( cols - width - 4 ))
+    (( dw < 30 )) && dw=30
+    for i in "${!usages[@]}"; do
+        local first=1
+        while IFS= read -r line; do
+            if (( first )); then
+                printf '\033[1;36m%-*s\033[0m  %s\n' "$width" "${usages[i]}" "$line"
+                first=0
+            else
+                printf '%-*s  %s\n' "$width" "" "$line"
+            fi
+        done < <(printf '%s\n' "${descs[i]}" | fold -s -w "$dw")
+    done
+}
