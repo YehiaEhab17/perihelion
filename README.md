@@ -1,5 +1,3 @@
-**Perihelion:** The point on the orbit of a celestial body that is closest to the sun.
-
 A hand-picked selection of my dotfiles.
 
 | File | What it is |
